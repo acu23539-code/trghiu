@@ -1,0 +1,1777 @@
+-- Trung Hieu Auto Collect | Steal a Brainrot base collector
+repeat task.wait() until game:IsLoaded()
+
+local Players = game:GetService("Players")
+local TweenService = game:GetService("TweenService")
+local UserInputService = game:GetService("UserInputService")
+local HttpService = game:GetService("HttpService")
+local PathfindingService = game:GetService("PathfindingService")
+local RunService = game:GetService("RunService")
+local LP = Players.LocalPlayer
+local PlayerGui = LP:WaitForChild("PlayerGui")
+
+local IS_MOBILE = UserInputService.TouchEnabled and not UserInputService.KeyboardEnabled
+local MENU_KEY = Enum.KeyCode.RightAlt
+
+local BG = Color3.fromRGB(8, 14, 12)
+local PANEL = Color3.fromRGB(12, 22, 18)
+local PANEL2 = Color3.fromRGB(18, 32, 26)
+local HOVER = Color3.fromRGB(28, 48, 38)
+local STROKE = Color3.fromRGB(40, 80, 60)
+local LINE = Color3.fromRGB(24, 40, 32)
+local WHITE = Color3.fromRGB(235, 255, 245)
+local BLACK = Color3.fromRGB(6, 12, 10)
+local SUB = Color3.fromRGB(140, 190, 165)
+local DIM = Color3.fromRGB(80, 120, 100)
+local OFF = Color3.fromRGB(30, 50, 40)
+local ACCENT = Color3.fromRGB(72, 230, 170)
+local FB, FM, FX = Enum.Font.GothamBold, Enum.Font.GothamMedium, Enum.Font.GothamBlack
+
+local function new(class, props, parent)
+	local o = Instance.new(class)
+	for k, v in pairs(props) do o[k] = v end
+	if parent then o.Parent = parent end
+	return o
+end
+local function corner(p, r) return new("UICorner", { CornerRadius = UDim.new(0, r) }, p) end
+local function stroke(p, c, t) return new("UIStroke", { Color = c or STROKE, Thickness = t or 1, ApplyStrokeMode = Enum.ApplyStrokeMode.Border }, p) end
+local function tween(o, t, props, style)
+	local tw = TweenService:Create(o, TweenInfo.new(t, style or Enum.EasingStyle.Quint, Enum.EasingDirection.Out), props)
+	tw:Play()
+	return tw
+end
+local function label(parent, props)
+	local base = {
+		BackgroundTransparency = 1, Font = FB, TextSize = 12, TextColor3 = WHITE, Text = "",
+		TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd,
+	}
+	for k, v in pairs(props) do base[k] = v end
+	return new("TextLabel", base, parent)
+end
+local function isPointer(i) return i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch end
+local function isMove(i) return i.UserInputType == Enum.UserInputType.MouseMovement or i.UserInputType == Enum.UserInputType.Touch end
+local function stripTags(s) return (tostring(s or ""):gsub("<[^>]+>", "")) end
+local function norm(x) return (stripTags(x or ""):gsub("^%s+", ""):gsub("%s+$", "")) end
+local SUFFIX = { K = 1e3, M = 1e6, B = 1e9, T = 1e12, QA = 1e15, QI = 1e18, SX = 1e21 }
+local function parseCash(s)
+	s = stripTags(s):gsub(",", "")
+	local num, suf = s:match("%$%s*([%d%.]+)%s*(%a*)")
+	local n = tonumber(num or "")
+	if not n then return nil end
+	local m = SUFFIX[(suf or ""):upper()]
+	return m and n * m or n
+end
+local function fmtCash(n)
+	if not n or n <= 0 then return "$0" end
+	for _, u in ipairs({ { 1e21, "Sx" }, { 1e18, "Qi" }, { 1e15, "Qa" }, { 1e12, "T" }, { 1e9, "B" }, { 1e6, "M" }, { 1e3, "K" } }) do
+		if n >= u[1] then return string.format("$%.2f%s", n / u[1], u[2]) end
+	end
+	return "$" .. math.floor(n)
+end
+local function fmtTime(sec)
+	sec = math.max(0, math.floor(sec))
+	if sec >= 3600 then return string.format("%d:%02d:%02d", sec // 3600, (sec % 3600) // 60, sec % 60) end
+	return string.format("%d:%02d", sec // 60, sec % 60)
+end
+local function flatDist(a, b) return Vector3.new(a.X - b.X, 0, a.Z - b.Z).Magnitude end
+local function gethuiSafe()
+	local ok, h = pcall(function() return gethui() end)
+	return (ok and typeof(h) == "Instance") and h or PlayerGui
+end
+local function getChar() return LP.Character end
+local function getHum() local c = getChar() return c and c:FindFirstChildOfClass("Humanoid") end
+local function getRoot() local c = getChar() return c and c:FindFirstChild("HumanoidRootPart") end
+
+local genv = _G
+if genv.__NOX_COLLECT_UNLOAD then pcall(genv.__NOX_COLLECT_UNLOAD) end
+local running = true
+local Conns = {}
+local function bind(c) Conns[#Conns + 1] = c return c end
+
+local State = {
+	Auto = false, Mode = "Walk", Every = 10, FarmMins = 0, SkipEmpty = true, ShowPath = true, GoHome = true,
+	PauseCarry = true, MinPending = 0, ResetStuck = true, DefaultAnims = true, Resets = 0,
+	Collected = 0, Runs = 0, Done = 0, Total = 0, Skipped = 0, Stucks = 0,
+	FarmStart = nil, Phase = "idle", Target = "", Busy = false, Stop = false,
+}
+
+local function readInfo(inst, info)
+	for _, d in ipairs(inst:GetDescendants()) do
+		if d:IsA("TextLabel") then
+			local n, txt = d.Name:lower(), d.Text
+			if n == "displayname" then
+				info.name = info.name or norm(txt)
+			elseif n == "generation" or n:find("persec") or n:find("income") then
+				if stripTags(txt):find("/s", 1, true) then
+					local v = parseCash(txt)
+					if v then info.mps = math.max(info.mps or 0, v) end
+				end
+			end
+		end
+	end
+	return info
+end
+local function signOwner(plot)
+	local sign = plot:FindFirstChild("PlotSign")
+	if not sign then return nil end
+	for _, d in ipairs(sign:GetDescendants()) do
+		if d:IsA("TextLabel") then
+			local owner = stripTags(d.Text):match("^(.+)'s Base$")
+			if owner then return owner end
+		end
+	end
+end
+local function isOwnPlot(plot)
+	local sign = plot:FindFirstChild("PlotSign")
+	local yours = sign and sign:FindFirstChild("YourBase")
+	if yours and yours:IsA("BillboardGui") and yours.Enabled then return true end
+	for _, key in ipairs({ "Owner", "OwnerId", "OwnerUserId", "UserId", "Player" }) do
+		local a = plot:GetAttribute(key)
+		if a ~= nil and (a == LP.UserId or a == LP.Name or a == tostring(LP.UserId)) then return true end
+		local v = plot:FindFirstChild(key)
+		if v then
+			if v:IsA("ObjectValue") and v.Value == LP then return true end
+			if v:IsA("ValueBase") and not v:IsA("ObjectValue") and (v.Value == LP.Name or v.Value == LP.UserId) then return true end
+		end
+	end
+	local owner = signOwner(plot)
+	return owner ~= nil and (owner == LP.DisplayName or owner == LP.Name)
+end
+local plotCache
+local function ownPlot()
+	if plotCache and plotCache.Parent and isOwnPlot(plotCache) then return plotCache end
+	plotCache = nil
+	local plots = workspace:FindFirstChild("Plots")
+	if not plots then return nil end
+	for _, p in ipairs(plots:GetChildren()) do
+		if isOwnPlot(p) then plotCache = p return p end
+	end
+end
+local function hasTouch(p) return p:FindFirstChildOfClass("TouchTransmitter") ~= nil or p:FindFirstChild("TouchInterest") ~= nil end
+local function looksCollect(p)
+	local cur = p
+	for _ = 1, 4 do
+		if not cur then break end
+		local n = cur.Name:lower()
+		if n:find("collect", 1, true) or n:find("claim", 1, true) then return true end
+		cur = cur.Parent
+	end
+	return false
+end
+local CashLabels = {}
+local function labelWorldPos(l)
+	local g = l:FindFirstAncestorWhichIsA("BillboardGui") or l:FindFirstAncestorWhichIsA("SurfaceGui")
+	if not g then return nil end
+	local a = g.Adornee or g.Parent
+	if a and a:IsA("BasePart") then return a.Position end
+	if a and a:IsA("Attachment") then return a.WorldPosition end
+	if a and a:IsA("Model") then
+		local ok, piv = pcall(a.GetPivot, a)
+		if ok then return piv.Position end
+	end
+	return nil
+end
+local function isCashLabel(l)
+	if not ((l:IsA("TextLabel") or l:IsA("TextButton")) and l.Visible) then return false end
+	local t = stripTags(l.Text)
+	return t:find("$", 1, true) ~= nil and not t:find("/s", 1, true) and not t:lower():find("offline", 1, true)
+end
+local function refreshCashLabels(plot)
+	local list = {}
+	local function take(root)
+		for _, d in ipairs(root:GetDescendants()) do
+			if isCashLabel(d) then
+				local pos = labelWorldPos(d)
+				if pos then list[#list + 1] = { l = d, pos = pos } end
+			end
+		end
+	end
+	if plot then take(plot) end
+	for _, g in ipairs(PlayerGui:GetDescendants()) do
+		if g:IsA("BillboardGui") or g:IsA("SurfaceGui") then
+			local a = g.Adornee
+			if a and plot and a:IsDescendantOf(plot) then take(g) end
+		end
+	end
+	CashLabels = list
+end
+local function pendingNear(pos)
+	local best, bd
+	for _, c in ipairs(CashLabels) do
+		if c.l.Parent and c.l.Visible then
+			local d = flatDist(c.pos, pos)
+			if d < 7 and math.abs(c.pos.Y - pos.Y) < 9 and (not bd or d < bd) then
+				local v = parseCash(c.l.Text)
+				if v then best, bd = v, d end
+			end
+		end
+	end
+	return best
+end
+
+local lineClear
+local PopupSum = 0
+local Floors = {}
+local SeenNames = {}
+local UsedConn = {}
+local SKIP_MODELS = {
+	animalpodiums = true, decorations = true, invisiblewalls = true, laser = true, laserhitbox = true, purchases = true,
+	plotsign = true, mainroot = true, multiplier = true, deliveryhitbox = true, stealhitbox = true, slope = true,
+	friendpanel = true, animaltarget = true, skin = true, unlock = true, cash = true, spawn = true,
+}
+local function buildFloors(ys)
+	table.sort(ys)
+	local levels = {}
+	for _, y in ipairs(ys) do
+		if #levels == 0 or y - levels[#levels] > 4 then levels[#levels + 1] = y end
+	end
+	Floors = levels
+end
+local function floorOfY(y)
+	if #Floors == 0 then return 1 end
+	local idx = 1
+	for i, lv in ipairs(Floors) do
+		if y >= lv - 4.5 then idx = i end
+	end
+	return idx
+end
+local function feetY()
+	local root, hum = getRoot(), getHum()
+	if not root then return 0 end
+	return root.Position.Y - (hum and hum.HipHeight or 2) - root.Size.Y / 2
+end
+local function myFloor() return floorOfY(feetY() + 1) end
+
+local function scanBase()
+	local plot = ownPlot()
+	local out = {}
+	if not plot then return out, nil end
+	local podiums = plot:FindFirstChild("AnimalPodiums")
+	if not podiums then return out, plot end
+	refreshCashLabels(plot)
+	local pods, ys = {}, {}
+	for _, pod in ipairs(podiums:GetChildren()) do
+		local base = pod:FindFirstChild("Base")
+		local sp = base and base:FindFirstChild("Spawn")
+		local at = sp and sp.Position
+		if not at then
+			local ok, piv = pcall(function() return pod:GetPivot() end)
+			at = ok and piv.Position or nil
+		end
+		if at then
+			ys[#ys + 1] = at.Y
+			local named, touchy = {}, {}
+			for _, d in ipairs(pod:GetDescendants()) do
+				if d:IsA("BasePart") and hasTouch(d) then
+					if looksCollect(d) then named[#named + 1] = d else touchy[#touchy + 1] = d end
+				end
+			end
+			local parts = #named > 0 and named or touchy
+			if #parts > 0 then pods[#pods + 1] = { pod = pod, at = at, parts = parts } end
+		end
+	end
+	buildFloors(ys)
+	local overheads = {}
+	local debris = workspace:FindFirstChild("Debris")
+	if debris then
+		for _, o in ipairs(debris:GetChildren()) do
+			if o.Name == "FastOverheadTemplate" and o:IsA("BasePart") then
+				local bb = o:FindFirstChild("AnimalOverhead")
+				if bb then
+					local info = readInfo(bb, {})
+					if info.name and info.name ~= "" and info.mps and info.mps > 0 then
+						overheads[#overheads + 1] = { pos = o.Position, info = info }
+					end
+				end
+			end
+		end
+	end
+	local links = {}
+	for oi, oh in ipairs(overheads) do
+		for pi, pd in ipairs(pods) do
+			local d = flatDist(oh.pos, pd.at)
+			if d < 5 and oh.pos.Y > pd.at.Y - 3 and oh.pos.Y < pd.at.Y + 20 then links[#links + 1] = { d = d, oi = oi, pi = pi } end
+		end
+	end
+	table.sort(links, function(a, b) return a.d < b.d end)
+	local podOh, used = {}, {}
+	for _, l in ipairs(links) do
+		if not podOh[l.pi] and not used[l.oi] then podOh[l.pi] = overheads[l.oi] used[l.oi] = true end
+	end
+	for _, oh in pairs(podOh) do SeenNames[norm(oh.info.name):lower()] = true end
+	local mlinks = {}
+	for _, ch in ipairs(plot:GetChildren()) do
+		if ch:IsA("Model") and not SKIP_MODELS[ch.Name:lower()] and not ch.Name:lower():find("podium", 1, true) then
+			if ch:FindFirstChildWhichIsA("BasePart", true) then
+				local ok, piv = pcall(ch.GetPivot, ch)
+				if ok then
+					for pi, pd in ipairs(pods) do
+						local d = flatDist(piv.Position, pd.at)
+						if d < 4 and piv.Position.Y > pd.at.Y - 3 and piv.Position.Y < pd.at.Y + 12 then
+							mlinks[#mlinks + 1] = { d = d, m = ch, pi = pi }
+						end
+					end
+				end
+			end
+		end
+	end
+	table.sort(mlinks, function(a, b) return a.d < b.d end)
+	local podM, usedM = {}, {}
+	for _, l in ipairs(mlinks) do
+		if not podM[l.pi] and not usedM[l.m] then podM[l.pi] = l.m usedM[l.m] = true end
+	end
+	for pi, pd in ipairs(pods) do
+		local oh, m = podOh[pi], podM[pi]
+		if oh or m then
+			local main = pd.parts[1]
+			out[#out + 1] = {
+				pod = pd.pod, at = pd.at, parts = pd.parts, pad = main, name = oh and oh.info.name or m.Name,
+				mps = oh and oh.info.mps or 0,
+				pending = pendingNear(main.Position) or pendingNear(pd.at), floor = floorOfY(pd.at.Y),
+				slot = tonumber(pd.pod.Name),
+			}
+		end
+	end
+	return out, plot
+end
+
+local function cashNow()
+	for _, k in ipairs({ "Cash", "Money", "cash", "money" }) do
+		local a = LP:GetAttribute(k)
+		if type(a) == "number" then return a end
+	end
+	local ls = LP:FindFirstChild("leaderstats")
+	if ls then
+		for _, v in ipairs(ls:GetChildren()) do
+			local n = v.Name:lower()
+			if (n:find("cash", 1, true) or n:find("money", 1, true)) and v:IsA("ValueBase") and type(v.Value) == "number" then
+				return v.Value
+			end
+		end
+	end
+	return nil
+end
+local ZONE_NAMES = { "DeliveryHitbox", "DeliveryZone", "CollectZone", "Delivery", "MainRoot" }
+local function homePos(plot)
+	plot = plot or ownPlot()
+	if not plot then return nil end
+	for _, n in ipairs(ZONE_NAMES) do
+		local p = plot:FindFirstChild(n, true)
+		if p and p:IsA("BasePart") then return p.Position end
+	end
+	return nil
+end
+
+-- Natural pad contact only
+local canTouch = true
+PopupSum = 0
+local popSeen = setmetatable({}, { __mode = "k" })
+local function readPopup(d)
+	if popSeen[d] or not (d:IsA("TextLabel") or d:IsA("TextButton")) then return end
+	local t = stripTags(d.Text)
+	if t:match("^%s*%+%s*%$") then
+		local v = parseCash(t)
+		if v and v > 0 then
+			popSeen[d] = true
+			PopupSum += v
+		end
+	end
+end
+bind(PlayerGui.DescendantAdded:Connect(function(d)
+	if not State.Busy then return end
+	if d:IsA("TextLabel") or d:IsA("TextButton") then
+		task.defer(readPopup, d)
+		task.delay(0.15, readPopup, d)
+	end
+end))
+local PathFolder = new("Folder", { Name = HttpService:GenerateGUID(false):sub(1, 10) }, workspace.CurrentCamera)
+local function clearPath() PathFolder:ClearAllChildren() end
+local function dotAt(pos, big, color)
+	local p = Instance.new("Part")
+	p.Anchored = true
+	p.CanCollide = false
+	p.CanTouch = false
+	p.CanQuery = false
+	p.CastShadow = false
+	p.Shape = Enum.PartType.Ball
+	p.Material = Enum.Material.Neon
+	p.Size = Vector3.new(big and 0.9 or 0.5, big and 0.9 or 0.5, big and 0.9 or 0.5)
+	p.Color = color or WHITE
+	p.Transparency = 0.25
+	p.Position = pos + Vector3.new(0, 0.6, 0)
+	p.Parent = PathFolder
+end
+local function drawPath(wps)
+	clearPath()
+	if not State.ShowPath then return end
+	for i, wp in ipairs(wps) do
+		dotAt(wp.Position, wp.Action == Enum.PathWaypointAction.Jump, i == #wps and Color3.fromRGB(48, 209, 88) or nil)
+	end
+end
+
+local status
+local function setPhase(ph, target)
+	State.Phase = ph
+	if target then State.Target = target end
+	if status then status() end
+end
+local function stopped() return not running or State.Stop end
+local function carrying()
+	local v = LP:GetAttribute("Stealing")
+	return v ~= nil and v ~= false
+end
+
+local function passable(part)
+	if not part:IsA("BasePart") then return true end
+	if not part.CanCollide or part.Transparency >= 0.95 then return true end
+	local n = part.Name:lower()
+	local pn = part.Parent and part.Parent.Name:lower() or ""
+	return n:find("laser", 1, true) ~= nil or pn:find("laser", 1, true) ~= nil or n:find("hitbox", 1, true) ~= nil
+		or n:find("invisible", 1, true) ~= nil or pn:find("invisible", 1, true) ~= nil
+end
+lineClear = function(from, to)
+	local ignore = { getChar(), PathFolder }
+	local origin = Vector3.new(from.X, from.Y, from.Z)
+	local target = Vector3.new(to.X, from.Y, to.Z)
+	for _ = 1, 16 do
+		local dir = target - origin
+		if dir.Magnitude < 0.2 then return true end
+		local params = RaycastParams.new()
+		params.FilterType = Enum.RaycastFilterType.Exclude
+		params.FilterDescendantsInstances = ignore
+		local hit = workspace:Raycast(origin, dir, params)
+		if not hit then return true end
+		if passable(hit.Instance) then
+			ignore[#ignore + 1] = hit.Instance
+			origin = hit.Position + dir.Unit * 0.05
+		else
+			return false
+		end
+	end
+	return false
+end
+
+local Arrive = nil
+local modded = setmetatable({}, { __mode = "k" })
+local function passThroughLasers()
+	local plots = workspace:FindFirstChild("Plots")
+	local plot = ownPlot()
+	if not plot then return end
+	for _, d in ipairs(plot:GetDescendants()) do
+		if d:IsA("BasePart") and not modded[d] then
+			local n = d.Name:lower()
+			local pn = d.Parent and d.Parent.Name:lower() or ""
+			if n:find("laser", 1, true) or pn:find("laser", 1, true) or n:find("invisible", 1, true) or pn:find("invisiblewall", 1, true)
+				or n:find("hitbox", 1, true) or n:find("barrier", 1, true) then
+				modded[d] = true
+				pcall(function()
+					local m = Instance.new("PathfindingModifier")
+					m.PassThrough = true
+					m.Label = "PassThrough"
+					m.Parent = d
+				end)
+			end
+		end
+	end
+	local _ = plots
+end
+local function walkTo(goal, finalTol, sameFloor)
+	pcall(passThroughLasers)
+	local root, hum = getRoot(), getHum()
+	if not (root and hum) or hum.Health <= 0 then return false, "dead" end
+	local path = PathfindingService:CreatePath({
+		AgentRadius = 1.2, AgentHeight = 4.6, AgentCanJump = true, AgentCanClimb = true, WaypointSpacing = 3,
+		Costs = { PassThrough = 1 },
+	})
+	local wps
+	local cur, goalF = myFloor(), floorOfY(goal.Y - 2)
+	if cur == goalF and lineClear(root.Position, goal) then
+		wps = { PathWaypoint.new(goal, Enum.PathWaypointAction.Walk) }
+	else
+		local ok = pcall(function() path:ComputeAsync(root.Position, goal) end)
+		if ok and path.Status == Enum.PathStatus.Success then
+			wps = path:GetWaypoints()
+			if cur == goalF then
+				for _, wp in ipairs(wps) do
+					if floorOfY(wp.Position.Y + 0.5) ~= cur then
+						wps = { PathWaypoint.new(goal, Enum.PathWaypointAction.Walk) }
+						break
+					end
+				end
+			end
+		else
+			if cur ~= goalF then return false, "nopath" end
+			wps = { PathWaypoint.new(goal, Enum.PathWaypointAction.Walk) }
+		end
+	end
+	drawPath(wps)
+	local blocked = false
+	local bc = path.Blocked:Connect(function() blocked = true end)
+	local result, why = true, nil
+	local goalFloor = floorOfY(goal.Y - 2)
+	for i, wp in ipairs(wps) do
+		if stopped() then result, why = false, "stopped" break end
+		if blocked then result, why = false, "blocked" break end
+		if wp.Action == Enum.PathWaypointAction.Jump then hum.Jump = true end
+		hum:MoveTo(wp.Position)
+		local last = i == #wps
+		local t0, lastPos, lastMove, kicks, lastPush = os.clock(), root.Position, os.clock(), 0, os.clock()
+		local reached = false
+		while not stopped() do
+			local r = getRoot()
+			if not r then result, why = false, "dead" break end
+			local d = flatDist(r.Position, wp.Position)
+			if Arrive and Arrive() then
+				bc:Disconnect()
+				return true
+			end
+			local floorOk = not sameFloor or not last or myFloor() == goalFloor
+			if d < (last and (finalTol or 1.8) or 2.6) and math.abs(r.Position.Y - wp.Position.Y) < 6 and floorOk then reached = true break end
+			if (r.Position - lastPos).Magnitude > 0.7 then
+				lastPos, lastMove = r.Position, os.clock()
+				setPhase(wp.Action == Enum.PathWaypointAction.Jump and "jumping" or "walking")
+			end
+			if os.clock() - lastMove > 0.6 and Arrive and Arrive() then
+				bc:Disconnect()
+				return true
+			end
+			if os.clock() - lastMove > 0.6 then
+				kicks += 1
+				State.Stucks += 1
+				setPhase("stuck · jumping")
+				hum.Jump = true
+				hum:MoveTo(wp.Position)
+				lastMove = os.clock()
+				if kicks >= 3 then result, why = false, "stuck" break end
+			end
+			if os.clock() - t0 > 7 then result, why = false, "timeout" break end
+			if os.clock() - lastPush > 1 then lastPush = os.clock() hum:MoveTo(wp.Position) end
+			task.wait(0.05)
+		end
+		if not reached then
+			if result then result, why = false, "missed" end
+			break
+		end
+	end
+	bc:Disconnect()
+	return result, why
+end
+
+local DEFAULT_R15 = {
+	idle = { "507766666", "507766951" }, walk = { "507777826" }, run = { "507767714" }, jump = { "507765000" },
+	fall = { "507767968" }, climb = { "507765644" }, swim = { "507784897" }, swimidle = { "507785072" },
+}
+local DEFAULT_R6 = {
+	idle = { "180435571", "180435792" }, walk = { "180426354" }, run = { "180426354" }, jump = { "125750702" },
+	fall = { "180436148" }, climb = { "180436334" },
+}
+local savedAnims = nil
+local function useDefaultAnims(on)
+	local char, hum = getChar(), getHum()
+	local animate = char and char:FindFirstChild("Animate")
+	if not (animate and hum) then return end
+	if on then
+		if savedAnims and savedAnims.char == char then return end
+		local set = hum.RigType == Enum.HumanoidRigType.R6 and DEFAULT_R6 or DEFAULT_R15
+		savedAnims = { char = char, ids = {} }
+		for state, ids in pairs(set) do
+			local folder = animate:FindFirstChild(state)
+			if folder then
+				local i = 0
+				for _, a in ipairs(folder:GetChildren()) do
+					if a:IsA("Animation") then
+						i += 1
+						savedAnims.ids[a] = a.AnimationId
+						a.AnimationId = "rbxassetid://" .. (ids[i] or ids[1])
+					end
+				end
+			end
+		end
+	else
+		if not savedAnims then return end
+		if savedAnims.char == char then
+			for a, id in pairs(savedAnims.ids) do pcall(function() a.AnimationId = id end) end
+		end
+		savedAnims = nil
+	end
+	local animator = hum:FindFirstChildOfClass("Animator")
+	if animator then
+		for _, t in ipairs(animator:GetPlayingAnimationTracks()) do pcall(function() t:Stop(0) end) end
+	end
+end
+
+local regionCache, regionAt = nil, 0
+local function regionParts(plot)
+	if regionCache and os.clock() - regionAt < 4 then return regionCache end
+	local ok, cf, size = pcall(function() return plot:GetBoundingBox() end)
+	local list = {}
+	if ok and cf then
+		local params = OverlapParams.new()
+		params.FilterType = Enum.RaycastFilterType.Exclude
+		params.FilterDescendantsInstances = { getChar(), PathFolder }
+		local got = workspace:GetPartBoundsInBox(cf, size + Vector3.new(60, 40, 60), params)
+		for _, p in ipairs(got) do list[#list + 1] = p end
+	else
+		for _, d in ipairs(plot:GetDescendants()) do if d:IsA("BasePart") then list[#list + 1] = d end end
+	end
+	regionCache, regionAt = list, os.clock()
+	return list
+end
+local function ancestorNames(d)
+	local pn, cur = "", d.Parent
+	for _ = 1, 4 do
+		if not cur or cur == workspace then break end
+		pn = pn .. " " .. cur.Name:lower()
+		cur = cur.Parent
+	end
+	return pn
+end
+local function connectors(plot)
+	local out = {}
+	for _, d in ipairs(regionParts(plot)) do
+		if d:IsA("BasePart") and d.Parent and d.CanCollide then
+			local n = d.Name:lower()
+			local pn = ancestorNames(d)
+			local isLadder = d:IsA("TrussPart") or n:find("ladder", 1, true) or pn:find("ladder", 1, true) or n:find("climb", 1, true) or pn:find("climb", 1, true)
+			local isStair = n:find("stair", 1, true) or pn:find("stair", 1, true) or n:find("step", 1, true) or pn:find("step", 1, true) or n:find("ramp", 1, true) or pn:find("ramp", 1, true)
+			if isLadder or isStair then
+				local h = d.Size.Y
+				out[#out + 1] = { part = d, bottom = d.Position.Y - h / 2, top = d.Position.Y + h / 2, ladder = isLadder and true or false }
+			end
+		end
+	end
+	return out
+end
+local function extents(p)
+	local cf, s = p.CFrame, p.Size / 2
+	local ex = math.abs(cf.RightVector.X) * s.X + math.abs(cf.UpVector.X) * s.Y + math.abs(cf.LookVector.X) * s.Z
+	local ey = math.abs(cf.RightVector.Y) * s.X + math.abs(cf.UpVector.Y) * s.Y + math.abs(cf.LookVector.Y) * s.Z
+	local ez = math.abs(cf.RightVector.Z) * s.X + math.abs(cf.UpVector.Z) * s.Y + math.abs(cf.LookVector.Z) * s.Z
+	return ex, ey, ez
+end
+local function findStairChain(plot, fromY, toY)
+	local root = getRoot()
+	if not root then return nil end
+	local nodes = {}
+	for _, p in ipairs(regionParts(plot)) do
+		if p.Parent and p.CanCollide and not p:IsDescendantOf(getChar()) then
+			local ex, ey, ez = extents(p)
+			local top = p.Position.Y + ey
+			local width, length = math.min(ex, ez) * 2, math.max(ex, ez) * 2
+			if top > fromY + 0.35 and top < toY + 1.2 and width >= 1.4 and length <= 40 and ex * ez * 4 < 260 then
+				nodes[#nodes + 1] = { p = p, top = top, x = p.Position.X, z = p.Position.Z, ex = ex, ez = ez }
+			end
+		end
+	end
+	if #nodes == 0 then return nil end
+	local function gap(a, b)
+		local gx = math.max(0, math.abs(a.x - b.x) - a.ex - b.ex)
+		local gz = math.max(0, math.abs(a.z - b.z) - a.ez - b.ez)
+		return math.sqrt(gx * gx + gz * gz)
+	end
+	local prev, dist, queue = {}, {}, {}
+	for i, nd in ipairs(nodes) do
+		if nd.top <= fromY + 2.6 then
+			local walk = Vector3.new(nd.x - root.Position.X, 0, nd.z - root.Position.Z).Magnitude
+			dist[i] = walk
+			queue[#queue + 1] = i
+		end
+	end
+	if #queue == 0 then return nil end
+	local best, bestCost
+	local guard = 0
+	while #queue > 0 and guard < 6000 do
+		guard += 1
+		local bi, bc = 1, dist[queue[1]]
+		for qi = 2, #queue do
+			if dist[queue[qi]] < bc then bi, bc = qi, dist[queue[qi]] end
+		end
+		local i = table.remove(queue, bi)
+		local a = nodes[i]
+		if a.top >= toY - 1.1 then
+			if not bestCost or bc < bestCost then best, bestCost = i, bc end
+			break
+		end
+		for j, b in ipairs(nodes) do
+			if j ~= i and b.top > a.top - 0.4 and b.top - a.top <= 2.7 then
+				local g = gap(a, b)
+				if g <= 3 then
+					local cost = bc + g + 1 + math.max(0, b.top - a.top) * 0.5
+					if dist[j] == nil or cost < dist[j] then
+						local fresh = dist[j] == nil
+						dist[j] = cost
+						prev[j] = i
+						if fresh then queue[#queue + 1] = j end
+					end
+				end
+			end
+		end
+	end
+	if not best then return nil end
+	local chain, i = {}, best
+	while i do
+		table.insert(chain, 1, nodes[i])
+		i = prev[i]
+	end
+	local trimmed = { chain[1] }
+	for k = 2, #chain do
+		local last = trimmed[#trimmed]
+		if chain[k].top - last.top > 0.35 or k == #chain then trimmed[#trimmed + 1] = chain[k] end
+	end
+	return trimmed
+end
+local function stepOnto(nd, hum)
+	local t0 = os.clock()
+	local jumped = 0
+	while not stopped() and os.clock() - t0 < 2.2 do
+		local r = getRoot()
+		if not r then return false end
+		local onTop = feetY() >= nd.top - 0.9
+		local inside = math.abs(r.Position.X - nd.x) <= nd.ex + 0.6 and math.abs(r.Position.Z - nd.z) <= nd.ez + 0.6
+		if onTop and inside then return true end
+		hum:MoveTo(Vector3.new(nd.x, nd.top + 2, nd.z))
+		if nd.top - feetY() > 1.05 and (os.clock() - t0 > 0.25 * (jumped + 1)) and jumped < 4 then
+			hum.Jump = true
+			jumped += 1
+		end
+		task.wait(0.05)
+	end
+	return false
+end
+local function climbStairs(plot, target)
+	local hum = getHum()
+	if not hum then return false end
+	local cur = myFloor()
+	local offset = math.clamp((Floors[cur] or feetY()) - feetY(), -1, 6)
+	local fromY = feetY()
+	local toY = (Floors[target] or (fromY + 12)) - offset
+	setPhase("looking for stairs · floor " .. target)
+	local chain = findStairChain(plot, fromY, toY)
+	if not chain then return false end
+	if State.ShowPath then
+		clearPath()
+		for k, nd in ipairs(chain) do dotAt(Vector3.new(nd.x, nd.top, nd.z), k == #chain, k == #chain and Color3.fromRGB(48, 209, 88) or nil) end
+	end
+	if State.DefaultAnims then useDefaultAnims(true) end
+	setPhase("walking to the stairs · floor " .. target)
+	local first = chain[1]
+	walkTo(Vector3.new(first.x, first.top + 2.5, first.z), math.max(first.ex, first.ez) + 1)
+	setPhase("climbing the stairs · floor " .. target)
+	for k, nd in ipairs(chain) do
+		if stopped() then return false end
+		if not stepOnto(nd, hum) then
+			State.Stucks += 1
+			if not stepOnto(nd, hum) then return myFloor() >= target end
+		end
+		if k == #chain then break end
+	end
+	return myFloor() >= target or feetY() >= toY - 1.2
+end
+
+local climbNamed
+local function climbUp(target)
+	local plot = ownPlot()
+	if not plot then return false end
+	if climbNamed(target) and myFloor() >= target then return true end
+	if stopped() then return false end
+	return climbStairs(plot, target)
+end
+climbNamed = function(target)
+	local plot = ownPlot()
+	local root, hum = getRoot(), getHum()
+	if not (plot and root and hum) then return false end
+	local fromY, toY = Floors[myFloor()] or feetY(), Floors[target] or (feetY() + 10)
+	local best, bs
+	for _, c in ipairs(connectors(plot)) do
+		if c.bottom <= fromY + 5 and c.top >= toY - 4 then
+			local score = flatDist(c.part.Position, root.Position) + (c.ladder and 0 or 6)
+			if not bs or score < bs then best, bs = c, score end
+		end
+	end
+	if not best then
+		for _, c in ipairs(connectors(plot)) do
+			if c.top > fromY + 3 then
+				local score = flatDist(c.part.Position, root.Position) + math.abs(c.top - toY)
+				if not bs or score < bs then best, bs = c, score end
+			end
+		end
+	end
+	if not best then return false end
+	UsedConn[target] = best
+	if State.DefaultAnims then useDefaultAnims(true) end
+	local part = best.part
+	setPhase(best.ladder and ("going to the ladder · floor " .. target) or ("taking the stairs · floor " .. target))
+	if not best.ladder then
+		local up = Vector3.new(part.Position.X, best.top + 3, part.Position.Z)
+		return walkTo(up, 3)
+	end
+	local toward = flatDist(root.Position, part.Position) > 0.1 and (Vector3.new(root.Position.X, 0, root.Position.Z) - Vector3.new(part.Position.X, 0, part.Position.Z)).Unit or Vector3.new(0, 0, 1)
+	local base = Vector3.new(part.Position.X, fromY + 3, part.Position.Z) + toward * (math.max(part.Size.X, part.Size.Z) / 2 + 1.6)
+	walkTo(base, 2.2)
+	if stopped() then return false end
+	setPhase("climbing · floor " .. target)
+	if State.ShowPath then clearPath() dotAt(Vector3.new(part.Position.X, toY, part.Position.Z), true, Color3.fromRGB(48, 209, 88)) end
+	local t0, lastY, lastRise = os.clock(), feetY(), os.clock()
+	while not stopped() and os.clock() - t0 < 9 do
+		local r = getRoot()
+		if not r then return false end
+		local into = Vector3.new(part.Position.X, r.Position.Y, part.Position.Z)
+		hum:MoveTo(into)
+		if feetY() > lastY + 0.4 then lastY, lastRise = feetY(), os.clock() end
+		if os.clock() - lastRise > 0.8 then
+			hum.Jump = true
+			lastRise = os.clock()
+			State.Stucks += 1
+		end
+		if feetY() >= toY - 1.2 then
+			local over = Vector3.new(part.Position.X, toY + 3, part.Position.Z) - toward * (math.max(part.Size.X, part.Size.Z) / 2 + 3)
+			hum:MoveTo(over)
+			local t1 = os.clock()
+			while os.clock() - t1 < 1.2 and not stopped() do
+				if myFloor() >= target and flatDist(getRoot().Position, part.Position) > 1.5 then break end
+				task.wait(0.05)
+			end
+			return myFloor() >= target
+		end
+		task.wait(0.05)
+	end
+	return myFloor() >= target
+end
+
+local function climbDown(target)
+	local plot = ownPlot()
+	local root, hum = getRoot(), getHum()
+	if not (plot and root and hum) then return false end
+	local cur = myFloor()
+	local fromY, toY = Floors[cur] or feetY(), Floors[target] or (feetY() - 10)
+	local best = UsedConn[cur]
+	if not (best and best.part.Parent) then
+		best = nil
+		local bs
+		for _, c in ipairs(connectors(plot)) do
+			if c.top >= fromY - 4 and c.bottom <= toY + 5 then
+				local score = flatDist(c.part.Position, root.Position) + (c.ladder and 0 or 6)
+				if not bs or score < bs then best, bs = c, score end
+			end
+		end
+	end
+	if best then
+		local part = best.part
+		if not best.ladder then
+			setPhase("taking the stairs down · floor " .. target)
+			walkTo(Vector3.new(part.Position.X, best.bottom + 3, part.Position.Z), 3)
+			return myFloor() <= target
+		end
+		setPhase("down the ladder · floor " .. target)
+		local away = flatDist(root.Position, part.Position) > 0.1 and (Vector3.new(root.Position.X, 0, root.Position.Z) - Vector3.new(part.Position.X, 0, part.Position.Z)).Unit or Vector3.new(0, 0, 1)
+		local edge = Vector3.new(part.Position.X, fromY + 3, part.Position.Z) + away * (math.max(part.Size.X, part.Size.Z) / 2 + 1.4)
+		walkTo(edge, 2.2)
+		local t0 = os.clock()
+		while not stopped() and os.clock() - t0 < 6 do
+			local r = getRoot()
+			if not r then return false end
+			hum:MoveTo(Vector3.new(part.Position.X, r.Position.Y, part.Position.Z) - away * 3)
+			if myFloor() <= target then return true end
+			task.wait(0.05)
+		end
+		return myFloor() <= target
+	end
+	setPhase("looking for a drop · floor " .. target)
+	local floorPads = {}
+	for _, d in ipairs(plot:GetDescendants()) do
+		if d:IsA("BasePart") and d.Transparency < 1 and d.CanCollide and d.Size.X > 4 and d.Size.Z > 4 then
+			local top = d.Position.Y + d.Size.Y / 2
+			if math.abs(top - (fromY - 0.5)) < 1.5 then floorPads[#floorPads + 1] = d end
+		end
+	end
+	local edgePoint, ed
+	for _, d in ipairs(floorPads) do
+		local half = d.Size / 2
+		for _, off in ipairs({ Vector3.new(half.X + 2, 0, 0), Vector3.new(-half.X - 2, 0, 0), Vector3.new(0, 0, half.Z + 2), Vector3.new(0, 0, -half.Z - 2) }) do
+			local p = (d.CFrame * CFrame.new(off)).Position
+			local ray = workspace:Raycast(p + Vector3.new(0, 1, 0), Vector3.new(0, -6, 0))
+			if not ray then
+				local dd = flatDist(p, root.Position)
+				if not ed or dd < ed then edgePoint, ed = p, dd end
+			end
+		end
+	end
+	if not edgePoint then return false end
+	walkTo(Vector3.new(edgePoint.X, fromY + 3, edgePoint.Z), 2.5)
+	hum:MoveTo(edgePoint + (edgePoint - root.Position).Unit * 3)
+	local t0 = os.clock()
+	while not stopped() and os.clock() - t0 < 2.5 do
+		if myFloor() <= target then return true end
+		task.wait(0.05)
+	end
+	return myFloor() <= target
+end
+
+local function goTo(goal, finalTol)
+	local target = floorOfY(goal.Y - 2)
+	for attempt = 1, 4 do
+		if stopped() then return false end
+		if Arrive and Arrive() then return true end
+		local cur = myFloor()
+		if target > cur then
+			setPhase("heading up to floor " .. target)
+			local okDirect = walkTo(goal, finalTol, true)
+			if okDirect and myFloor() == target then return true end
+			if not climbUp(cur + 1) then
+				setPhase("can't find a way up")
+				if attempt >= 2 then return false, "noup" end
+				local root, hum = getRoot(), getHum()
+				if hum and root then hum.Jump = true hum:MoveTo(root.Position + root.CFrame.RightVector * (attempt % 2 == 0 and 6 or -6)) end
+				task.wait(0.4)
+			end
+		elseif target < cur then
+			setPhase("heading down to floor " .. target)
+			local ok, why = walkTo(goal, finalTol, true)
+			if ok and myFloor() == target then return true end
+			if why == "stopped" or why == "dead" then return false end
+			if not climbDown(cur - 1) then
+				setPhase("can't find a way down")
+				local root, hum = getRoot(), getHum()
+				if hum and root then hum.Jump = true hum:MoveTo(root.Position + root.CFrame.RightVector * (attempt % 2 == 0 and 6 or -6)) end
+				task.wait(0.4)
+			end
+		else
+			local ok, why = walkTo(goal, finalTol, true)
+			if ok then return true end
+			if why == "stopped" or why == "dead" then return false end
+			setPhase("rerouting")
+			local root, hum = getRoot(), getHum()
+			if not (root and hum) then return false end
+			hum.Jump = true
+			hum:MoveTo(root.Position + root.CFrame.RightVector * (attempt % 2 == 0 and 6 or -6) - root.CFrame.LookVector * 3)
+			task.wait(0.45)
+		end
+	end
+	return false
+end
+
+local function touchPad(e)
+	-- Stand on / step into pad so TouchInterest fires from normal physics.
+	local root, hum = getRoot(), getHum()
+	if not (root and hum) or hum.Health <= 0 then return end
+	for _, part in ipairs(e.parts) do
+		if part.Parent then
+			local goal = part.Position + Vector3.new(0, part.Size.Y * 0.5 + 2.2, 0)
+			if (root.Position - part.Position).Magnitude < 18 then
+				hum:MoveTo(goal)
+				local t0 = os.clock()
+				while os.clock() - t0 < 0.55 and not stopped() do
+					root = getRoot()
+					if not root then break end
+					if (root.Position - part.Position).Magnitude < 3.8 then break end
+					task.wait(0.05)
+				end
+				if root then
+					pcall(function()
+						-- slight settle on pad without teleport spam
+						local cf = part.CFrame * CFrame.new(0, part.Size.Y * 0.5 + 2.0, 0)
+						root.CFrame = CFrame.new(cf.Position)
+					end)
+					task.wait(0.12)
+				end
+			end
+		end
+	end
+end
+local function resetAndWait()
+	local hum, char = getHum(), getChar()
+	if not (hum and char) then return false end
+	State.Resets += 1
+	setPhase("stuck · resetting")
+	pcall(function() hum:ChangeState(Enum.HumanoidStateType.Dead) end)
+	pcall(function() hum.Health = 0 end)
+	local t0 = os.clock()
+	while os.clock() - t0 < 10 and not stopped() do
+		local c, h = getChar(), getHum()
+		if c and c ~= char and h and h.Health > 0 and c:FindFirstChild("HumanoidRootPart") then
+			task.wait(1)
+			savedAnims = nil
+			return true
+		end
+		task.wait(0.2)
+	end
+	return false
+end
+local function padDist(e)
+	local root = getRoot()
+	if not root then return math.huge end
+	local best = math.huge
+	for _, part in ipairs(e.parts) do
+		if part.Parent then
+			local rel = part.CFrame:PointToObjectSpace(root.Position)
+			local h = part.Size / 2
+			local cx, cz = math.clamp(rel.X, -h.X, h.X), math.clamp(rel.Z, -h.Z, h.Z)
+			local d = Vector2.new(rel.X - cx, rel.Z - cz).Magnitude
+			if d < best then best = d end
+		end
+	end
+	return best
+end
+local function collectOne(e)
+	local before, cash0 = e.pending, cashNow()
+	setPhase("walking", e.name .. "  ·  floor " .. e.floor)
+	local goal = e.pad.Position + Vector3.new(0, e.pad.Size.Y / 2 + 2.5, 0)
+	Arrive = function()
+		return padDist(e) < 4.5 and myFloor() == e.floor
+	end
+	local reached, why = goTo(goal, 2)
+	if not reached and padDist(e) < 9 and myFloor() == e.floor then reached = true end
+	if not reached and why == "noup" then
+		Arrive = nil
+		State.Skipped += 1
+		return false, "floor"
+	end
+	if not reached and State.ResetStuck and not stopped() and resetAndWait() then
+		setPhase("walking", e.name .. "  ·  floor " .. e.floor)
+		reached, why = goTo(goal, 2)
+	end
+	Arrive = nil
+	if not reached then
+		State.Skipped += 1
+		if why ~= "noup" then State.Done += 1 end
+		return false, why == "noup" and "floor" or nil
+	end
+	local hum0 = getHum()
+	local stepT = os.clock()
+	while hum0 and not stopped() and os.clock() - stepT < 1.6 do
+		local r0 = getRoot()
+		if not r0 then break end
+		local pad = e.pad
+		local rel = pad.CFrame:PointToObjectSpace(r0.Position)
+		local h = pad.Size / 2
+		local inset = Vector3.new(math.max(h.X - 0.8, 0), 0, math.max(h.Z - 0.8, 0))
+		if math.abs(rel.X) <= inset.X + 0.3 and math.abs(rel.Z) <= inset.Z + 0.3 then break end
+		local onPad = pad.CFrame:PointToWorldSpace(Vector3.new(math.clamp(rel.X, -inset.X, inset.X), h.Y, math.clamp(rel.Z, -inset.Z, inset.Z)))
+		hum0:MoveTo(onPad)
+		task.wait(0.05)
+	end
+	if hum0 then
+		local r0 = getRoot()
+		if r0 then hum0:MoveTo(r0.Position) end
+	end
+	setPhase("collecting", e.name .. "  ·  floor " .. e.floor)
+	refreshCashLabels(ownPlot())
+	before = pendingNear(e.pad.Position) or pendingNear(e.at) or before
+	local pop0 = PopupSum
+	touchPad(e)
+	local t0 = os.clock()
+	while os.clock() - t0 < 1.8 and not stopped() do
+		task.wait(0.15)
+		refreshCashLabels(ownPlot())
+		local now = pendingNear(e.pad.Position) or pendingNear(e.at)
+		local cash1 = cashNow()
+		if PopupSum > pop0 then
+			task.wait(0.2)
+			State.Collected += PopupSum - pop0
+			State.Done += 1
+			return true
+		end
+		if before and before > 0 and (not now or now < before * 0.5) then
+			State.Collected += before
+			State.Done += 1
+			return true
+		end
+		if cash0 and cash1 and cash1 > cash0 then
+			State.Collected += cash1 - cash0
+			State.Done += 1
+			return true
+		end
+		if os.clock() - t0 > 0.6 then touchPad(e) end
+	end
+	State.Done += 1
+	return before == nil
+end
+
+local function runFarm()
+	if State.Busy then return end
+	State.Busy, State.Stop = true, false
+	State.Runs += 1
+	local list, plot = scanBase()
+	if not plot then setPhase("no base found") State.Busy = false return end
+	local todo = {}
+	for _, e in ipairs(list) do
+		if not State.SkipEmpty or e.pending == nil or e.pending > State.MinPending then todo[#todo + 1] = e end
+	end
+	State.Total, State.Done = #todo, 0
+	if #todo == 0 then setPhase("nothing to collect", "") State.Busy = false return end
+	if State.Mode == "Instant" then
+		-- Fast sequential natural collects
+		setPhase("collecting pads", "")
+		local cash0 = cashNow()
+		local sum = 0
+		for _, e in ipairs(todo) do
+			if stopped() then break end
+			setPhase("collecting", e.name or "")
+			local goal = e.pad.Position + Vector3.new(0, e.pad.Size.Y / 2 + 2.5, 0)
+			local hum, root = getHum(), getRoot()
+			if hum and root then
+				hum:MoveTo(goal)
+				local t0 = os.clock()
+				while os.clock() - t0 < 1.2 and not stopped() do
+					root = getRoot()
+					if root and (root.Position - e.pad.Position).Magnitude < 5 then break end
+					task.wait(0.05)
+				end
+				touchPad(e)
+			end
+			sum += e.pending or 0
+			State.Done += 1
+			task.wait(0.08)
+		end
+		task.wait(0.5)
+		refreshCashLabels(plot)
+		local cash1 = cashNow()
+		if cash0 and cash1 and cash1 > cash0 then
+			State.Collected += cash1 - cash0
+		else
+			local left = 0
+			for _, e in ipairs(todo) do left += pendingNear(e.pad.Position) or 0 end
+			if sum > left then State.Collected += sum - left end
+		end
+	else
+		while #todo > 0 and not stopped() do
+			if State.PauseCarry and carrying() then
+				setPhase("paused · carrying")
+				task.wait(0.5)
+			else
+				local cur = myFloor()
+				local root = getRoot()
+				local here = root and root.Position or todo[1].at
+				local bi, bs
+				for i, e in ipairs(todo) do
+					local score = flatDist(e.pad.Position, here) + math.abs(e.floor - cur) * 200 + (e.floor < cur and 50 or 0)
+					if not bs or score < bs then bi, bs = i, score end
+				end
+				local e = table.remove(todo, bi)
+				local _, why = collectOne(e)
+				if why == "floor" then
+					local n = 0
+					for i = #todo, 1, -1 do
+						if todo[i].floor >= e.floor then table.remove(todo, i) n += 1 end
+					end
+					State.Skipped += n
+					State.Done += n + 1
+					setPhase("floor " .. e.floor .. " unreachable · skipped " .. (n + 1), "")
+					task.wait(0.6)
+				end
+			end
+		end
+		if State.GoHome and not stopped() then
+			local hp = homePos(plot)
+			if hp then setPhase("going home", "") goTo(hp + Vector3.new(0, 3, 0), 3) end
+		end
+	end
+	clearPath()
+	if State.DefaultAnims then useDefaultAnims(false) end
+	setPhase(State.Stop and "stopped" or "done", "")
+	State.Busy = false
+end
+
+if typeof(genv.__NOX_COLLECT_GUI) == "Instance" then pcall(function() genv.__NOX_COLLECT_GUI:Destroy() end) end
+local Gui = new("ScreenGui", {
+	Name = HttpService:GenerateGUID(false):sub(1, 12), ResetOnSpawn = false, IgnoreGuiInset = true,
+	ZIndexBehavior = Enum.ZIndexBehavior.Sibling, DisplayOrder = 9997,
+}, gethuiSafe())
+genv.__NOX_COLLECT_GUI = Gui
+
+-- Noxious original shell (compact rail + dock, not a tall settings clone)
+local W, H = 320, 420
+local Holder = new("Frame", {
+	Size = UDim2.fromOffset(W, H),
+	AnchorPoint = Vector2.new(0.5, 0.5),
+	Position = UDim2.fromScale(0.5, 0.5),
+	BackgroundTransparency = 1,
+	BorderSizePixel = 0,
+}, Gui)
+local Scale = new("UIScale", { Scale = 1 }, Holder)
+
+local Win = new("Frame", {
+	Size = UDim2.fromScale(1, 1),
+	BackgroundColor3 = BG,
+	BorderSizePixel = 0,
+	ClipsDescendants = true,
+}, Holder)
+corner(Win, 18)
+stroke(Win, STROKE, 1.2)
+
+-- left accent rail
+local rail = new("Frame", {
+	Size = UDim2.new(0, 4, 1, 0),
+	BackgroundColor3 = ACCENT,
+	BorderSizePixel = 0,
+}, Win)
+local railGrad = new("UIGradient", {
+	Rotation = 90,
+	Color = ColorSequence.new({
+		ColorSequenceKeypoint.new(0, ACCENT),
+		ColorSequenceKeypoint.new(1, Color3.fromRGB(30, 120, 90)),
+	}),
+}, rail)
+
+-- top brand strip
+local Head = new("Frame", {
+	Size = UDim2.new(1, -16, 0, 52),
+	Position = UDim2.fromOffset(10, 8),
+	BackgroundColor3 = PANEL,
+	BorderSizePixel = 0,
+}, Win)
+corner(Head, 12)
+stroke(Head, STROKE)
+
+local logo = new("TextLabel", {
+	Size = UDim2.fromOffset(34, 34),
+	Position = UDim2.fromOffset(10, 9),
+	BackgroundColor3 = PANEL2,
+	Text = "N",
+	Font = FX,
+	TextSize = 18,
+	TextColor3 = ACCENT,
+	TextXAlignment = Enum.TextXAlignment.Center,
+	TextYAlignment = Enum.TextYAlignment.Center,
+	BorderSizePixel = 0,
+}, Head)
+corner(logo, 10)
+
+local brandTitle = label(Head, {
+	Size = UDim2.new(1, -120, 0, 18),
+	Position = UDim2.fromOffset(52, 8),
+	Text = "TrungHieu",
+	Font = FX,
+	TextSize = 15,
+})
+local headSub = label(Head, {
+	Size = UDim2.new(1, -120, 0, 14),
+	Position = UDim2.fromOffset(52, 28),
+	Text = "base collect",
+	Font = FM,
+	TextSize = 11,
+	TextColor3 = SUB,
+})
+
+local XBtn = new("TextButton", {
+	Size = UDim2.fromOffset(28, 28),
+	AnchorPoint = Vector2.new(1, 0.5),
+	Position = UDim2.new(1, -10, 0.5, 0),
+	BackgroundColor3 = PANEL2,
+	Text = "×",
+	Font = FX,
+	TextSize = 16,
+	TextColor3 = SUB,
+	AutoButtonColor = false,
+	BorderSizePixel = 0,
+}, Head)
+corner(XBtn, 8)
+stroke(XBtn, STROKE)
+
+-- stats row (3 pills)
+local Tiles = new("Frame", {
+	Size = UDim2.new(1, -20, 0, 54),
+	Position = UDim2.fromOffset(10, 68),
+	BackgroundTransparency = 1,
+}, Win)
+local tiles = {}
+for i, nm in ipairs({ "HAUL", "RATE", "TIME" }) do
+	local f = new("Frame", {
+		Size = UDim2.new(1 / 3, -6, 1, 0),
+		Position = UDim2.new((i - 1) / 3, (i - 1) * 3, 0, 0),
+		BackgroundColor3 = PANEL,
+		BorderSizePixel = 0,
+	}, Tiles)
+	corner(f, 11)
+	stroke(f, STROKE)
+	tiles[i] = label(f, {
+		Size = UDim2.new(1, -8, 0, 20),
+		Position = UDim2.fromOffset(4, 8),
+		Text = "—",
+		Font = FX,
+		TextSize = 13,
+		TextXAlignment = Enum.TextXAlignment.Center,
+		TextColor3 = ACCENT,
+	})
+	label(f, {
+		Size = UDim2.new(1, -8, 0, 12),
+		Position = UDim2.fromOffset(4, 30),
+		Text = nm,
+		Font = FB,
+		TextSize = 9,
+		TextColor3 = SUB,
+		TextXAlignment = Enum.TextXAlignment.Center,
+	})
+end
+
+-- live status card
+local Now = new("Frame", {
+	Size = UDim2.new(1, -20, 0, 56),
+	Position = UDim2.fromOffset(10, 130),
+	BackgroundColor3 = PANEL,
+	BorderSizePixel = 0,
+}, Win)
+corner(Now, 12)
+stroke(Now, STROKE)
+local nowA = label(Now, {
+	Size = UDim2.new(1, -70, 0, 16),
+	Position = UDim2.fromOffset(12, 8),
+	Text = "idle",
+	Font = FX,
+	TextSize = 13,
+	TextColor3 = ACCENT,
+})
+local nowB = label(Now, {
+	Size = UDim2.new(1, -24, 0, 12),
+	Position = UDim2.fromOffset(12, 26),
+	Text = "",
+	Font = FM,
+	TextSize = 10,
+	TextColor3 = SUB,
+})
+local nowC = label(Now, {
+	Size = UDim2.fromOffset(56, 16),
+	Position = UDim2.new(1, -64, 0, 8),
+	Text = "",
+	Font = FX,
+	TextSize = 12,
+	TextXAlignment = Enum.TextXAlignment.Right,
+	TextColor3 = WHITE,
+})
+local bar = new("Frame", {
+	Size = UDim2.new(1, -24, 0, 4),
+	Position = UDim2.new(0, 12, 1, -12),
+	BackgroundColor3 = OFF,
+	BorderSizePixel = 0,
+}, Now)
+corner(bar, 2)
+local barFill = new("Frame", {
+	Size = UDim2.new(0, 0, 1, 0),
+	BackgroundColor3 = ACCENT,
+	BorderSizePixel = 0,
+}, bar)
+corner(barFill, 2)
+
+-- controls list
+local LIST_Y = 196
+local List = new("ScrollingFrame", {
+	Size = UDim2.new(1, -16, 0, 140),
+	Position = UDim2.fromOffset(8, LIST_Y),
+	BackgroundTransparency = 1,
+	BorderSizePixel = 0,
+	ScrollBarThickness = 3,
+	ScrollBarImageColor3 = DIM,
+	CanvasSize = UDim2.new(),
+	AutomaticCanvasSize = Enum.AutomaticSize.Y,
+	ScrollingDirection = Enum.ScrollingDirection.Y,
+}, Win)
+new("UIPadding", { PaddingLeft = UDim.new(0, 2), PaddingRight = UDim.new(0, 6), PaddingBottom = UDim.new(0, 4) }, List)
+local Card = new("Frame", {
+	Size = UDim2.new(1, 0, 0, 0),
+	AutomaticSize = Enum.AutomaticSize.Y,
+	BackgroundColor3 = PANEL,
+	BorderSizePixel = 0,
+}, List)
+corner(Card, 12)
+stroke(Card, STROKE)
+new("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder, Padding = UDim.new(0, 0) }, Card)
+
+local rowN = 0
+local function row(h)
+	rowN += 1
+	local r = new("Frame", {
+		Size = UDim2.new(1, 0, 0, h),
+		BackgroundTransparency = 1,
+		LayoutOrder = rowN,
+	}, Card)
+	if rowN > 1 then
+		new("Frame", {
+			Size = UDim2.new(1, -20, 0, 1),
+			Position = UDim2.fromOffset(10, 0),
+			BackgroundColor3 = LINE,
+			BorderSizePixel = 0,
+		}, r)
+	end
+	return r
+end
+
+local function toggle(title, desc, initial, cb)
+	local r = row(48)
+	label(r, {
+		Size = UDim2.new(1, -70, 0, 15),
+		Position = UDim2.fromOffset(12, 8),
+		Text = title,
+		Font = FB,
+		TextSize = 12,
+	})
+	local d = label(r, {
+		Size = UDim2.new(1, -70, 0, 12),
+		Position = UDim2.fromOffset(12, 26),
+		Text = desc,
+		Font = FM,
+		TextSize = 10,
+		TextColor3 = SUB,
+	})
+	local sw = new("TextButton", {
+		Size = UDim2.fromOffset(44, 24),
+		AnchorPoint = Vector2.new(1, 0.5),
+		Position = UDim2.new(1, -12, 0.5, 0),
+		BackgroundColor3 = OFF,
+		Text = "",
+		AutoButtonColor = false,
+		BorderSizePixel = 0,
+	}, r)
+	corner(sw, 12)
+	local knob = new("Frame", {
+		Size = UDim2.fromOffset(18, 18),
+		Position = UDim2.fromOffset(3, 3),
+		BackgroundColor3 = SUB,
+		BorderSizePixel = 0,
+	}, sw)
+	corner(knob, 9)
+	local on = false
+	local function set(v)
+		on = v and true or false
+		tween(sw, 0.18, { BackgroundColor3 = on and ACCENT or OFF })
+		tween(knob, 0.22, {
+			Position = on and UDim2.fromOffset(23, 3) or UDim2.fromOffset(3, 3),
+			BackgroundColor3 = on and BLACK or SUB,
+		}, Enum.EasingStyle.Back)
+		cb(on)
+	end
+	sw.MouseButton1Click:Connect(function() set(not on) end)
+	local hit = new("TextButton", {
+		Size = UDim2.new(1, -66, 1, 0),
+		BackgroundTransparency = 1,
+		Text = "",
+	}, r)
+	hit.MouseButton1Click:Connect(function() set(not on) end)
+	if initial then set(true) end
+	return set, d
+end
+
+local function slider(title, unit, minV, maxV, default, fmt, cb)
+	local r = row(52)
+	label(r, {
+		Size = UDim2.fromOffset(140, 15),
+		Position = UDim2.fromOffset(12, 8),
+		Text = title,
+		Font = FB,
+		TextSize = 12,
+	})
+	local val = label(r, {
+		Size = UDim2.fromOffset(80, 15),
+		Position = UDim2.new(1, -92, 0, 8),
+		Text = "",
+		Font = FX,
+		TextSize = 12,
+		TextXAlignment = Enum.TextXAlignment.Right,
+		TextColor3 = ACCENT,
+	})
+	local track = new("Frame", {
+		Size = UDim2.new(1, -28, 0, 5),
+		Position = UDim2.fromOffset(14, 34),
+		BackgroundColor3 = OFF,
+		BorderSizePixel = 0,
+	}, r)
+	corner(track, 3)
+	local fill = new("Frame", {
+		Size = UDim2.new(0, 0, 1, 0),
+		BackgroundColor3 = ACCENT,
+		BorderSizePixel = 0,
+	}, track)
+	corner(fill, 3)
+	local knob = new("Frame", {
+		Size = UDim2.fromOffset(14, 14),
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = UDim2.new(0, 0, 0.5, 0),
+		BackgroundColor3 = ACCENT,
+		BorderSizePixel = 0,
+		ZIndex = 2,
+	}, track)
+	corner(knob, 7)
+	stroke(knob, BLACK, 1)
+	local function apply(v)
+		v = math.clamp(math.floor(v + 0.5), minV, maxV)
+		local rel = (v - minV) / (maxV - minV)
+		fill.Size = UDim2.new(rel, 0, 1, 0)
+		knob.Position = UDim2.new(rel, 0, 0.5, 0)
+		val.Text = fmt and fmt(v) or (v .. unit)
+		cb(v)
+	end
+	apply(default)
+	local hit = new("TextButton", {
+		Size = UDim2.new(1, 20, 0, 34),
+		Position = UDim2.new(0, -10, 0.5, -17),
+		BackgroundTransparency = 1,
+		Text = "",
+		ZIndex = 3,
+	}, track)
+	local dragging = false
+	local function fromX(x)
+		apply(minV + math.clamp((x - track.AbsolutePosition.X) / math.max(track.AbsoluteSize.X, 1), 0, 1) * (maxV - minV))
+	end
+	hit.InputBegan:Connect(function(i)
+		if isPointer(i) then
+			dragging = true
+			List.ScrollingEnabled = false
+			fromX(i.Position.X)
+		end
+	end)
+	bind(UserInputService.InputChanged:Connect(function(i)
+		if dragging and isMove(i) then fromX(i.Position.X) end
+	end))
+	bind(UserInputService.InputEnded:Connect(function(i)
+		if dragging and isPointer(i) then
+			dragging = false
+			List.ScrollingEnabled = true
+		end
+	end))
+end
+
+local setAuto, autoDesc = toggle("Auto Farm", "loop collect on your base", false, function(v)
+	State.Auto = v
+	if v then
+		State.FarmStart = State.FarmStart or os.clock()
+	else
+		State.Stop = true
+	end
+end)
+toggle("Skip Empty", "only pads with cash waiting", State.SkipEmpty, function(v) State.SkipEmpty = v end)
+toggle("Show Path", "route dots · large = jump", State.ShowPath, function(v)
+	State.ShowPath = v
+	if not v then clearPath() end
+end)
+slider("Wait between runs", "s", 3, 120, State.Every, nil, function(v) State.Every = v end)
+slider("Farm for", "", 0, 180, State.FarmMins, function(v)
+	return v == 0 and "no limit" or (v .. " min")
+end, function(v) State.FarmMins = v end)
+
+-- bottom dock
+local Foot = new("Frame", {
+	Size = UDim2.new(1, -20, 0, 44),
+	Position = UDim2.new(0, 10, 1, -54),
+	BackgroundTransparency = 1,
+}, Win)
+local GoBtn = new("TextButton", {
+	Size = UDim2.new(0.64, -4, 1, 0),
+	BackgroundColor3 = ACCENT,
+	Text = "COLLECT NOW",
+	Font = FX,
+	TextSize = 13,
+	TextColor3 = BLACK,
+	AutoButtonColor = false,
+	BorderSizePixel = 0,
+}, Foot)
+corner(GoBtn, 12)
+local StopBtn = new("TextButton", {
+	Size = UDim2.new(0.36, -4, 1, 0),
+	Position = UDim2.new(0.64, 4, 0, 0),
+	BackgroundColor3 = PANEL2,
+	Text = "STOP",
+	Font = FX,
+	TextSize = 12,
+	TextColor3 = WHITE,
+	AutoButtonColor = false,
+	BorderSizePixel = 0,
+}, Foot)
+corner(StopBtn, 12)
+stroke(StopBtn, STROKE)
+local GoScale = new("UIScale", {}, GoBtn)
+GoBtn.MouseEnter:Connect(function()
+	tween(GoBtn, 0.1, { BackgroundColor3 = Color3.fromRGB(100, 240, 190) })
+end)
+GoBtn.MouseLeave:Connect(function()
+	tween(GoBtn, 0.15, { BackgroundColor3 = ACCENT })
+end)
+StopBtn.MouseEnter:Connect(function()
+	tween(StopBtn, 0.1, { BackgroundColor3 = HOVER })
+end)
+StopBtn.MouseLeave:Connect(function()
+	tween(StopBtn, 0.15, { BackgroundColor3 = PANEL2 })
+end)
+GoBtn.MouseButton1Click:Connect(function()
+	GoScale.Scale = 0.96
+	tween(GoScale, 0.22, { Scale = 1 }, Enum.EasingStyle.Back)
+	if State.Busy then return end
+	State.FarmStart = State.FarmStart or os.clock()
+	task.spawn(runFarm)
+end)
+StopBtn.MouseButton1Click:Connect(function()
+	State.Stop = true
+	setAuto(false)
+	local hum, root = getHum(), getRoot()
+	if hum and root then hum:MoveTo(root.Position) end
+	clearPath()
+end)
+
+-- floating reopen orb
+local OpenBtn = new("TextButton", {
+	Size = UDim2.fromOffset(48, 48),
+	Position = UDim2.new(0, 16, 0.78, 0),
+	BackgroundColor3 = BG,
+	Text = "N",
+	Font = FX,
+	TextSize = 20,
+	TextColor3 = ACCENT,
+	Visible = false,
+	AutoButtonColor = false,
+	BorderSizePixel = 0,
+}, Gui)
+corner(OpenBtn, 24)
+stroke(OpenBtn, ACCENT, 2)
+local tag = label(OpenBtn, {
+	Size = UDim2.fromOffset(44, 13),
+	AnchorPoint = Vector2.new(0.5, 0),
+	Position = UDim2.new(0.5, 0, 1, 4),
+	Text = "NOX",
+	Font = FX,
+	TextSize = 9,
+	TextXAlignment = Enum.TextXAlignment.Center,
+	BackgroundColor3 = ACCENT,
+	BackgroundTransparency = 0,
+	TextColor3 = BLACK,
+})
+corner(tag, 6)
+local dot = new("Frame", {
+	Size = UDim2.fromOffset(10, 10),
+	Position = UDim2.new(1, -8, 0, -1),
+	BackgroundColor3 = OFF,
+	BorderSizePixel = 0,
+}, OpenBtn)
+corner(dot, 5)
+stroke(dot, BG, 2)
+
+local function attachDrag(handle, target, onTap)
+	local down, moved, sIn, sPos = false, false, nil, nil
+	handle.InputBegan:Connect(function(i)
+		if isPointer(i) then
+			down, moved, sIn, sPos = true, false, i.Position, target.Position
+		end
+	end)
+	bind(UserInputService.InputChanged:Connect(function(i)
+		if not down or not isMove(i) then return end
+		local d = i.Position - sIn
+		if not moved and Vector2.new(d.X, d.Y).Magnitude < 6 then return end
+		moved = true
+		target.Position = UDim2.new(sPos.X.Scale, sPos.X.Offset + d.X, sPos.Y.Scale, sPos.Y.Offset + d.Y)
+	end))
+	bind(UserInputService.InputEnded:Connect(function(i)
+		if down and isPointer(i) then
+			down = false
+			if not moved and onTap then onTap() end
+		end
+	end))
+end
+
+local function fit()
+	local cam = workspace.CurrentCamera
+	local vp = cam and cam.ViewportSize or Vector2.new(1280, 720)
+	Scale.Scale = math.clamp(math.min((vp.Y - 30) / H, 1) * (IS_MOBILE and 0.78 or 1), 0.5, 1)
+	OpenBtn.Size = UDim2.fromOffset(IS_MOBILE and 44 or 48, IS_MOBILE and 44 or 48)
+end
+fit()
+if workspace.CurrentCamera then
+	bind(workspace.CurrentCamera:GetPropertyChangedSignal("ViewportSize"):Connect(fit))
+end
+
+local function hide()
+	local s = Scale.Scale
+	tween(Scale, 0.16, { Scale = s * 0.88 })
+	task.delay(0.16, function()
+		Holder.Visible = false
+		Scale.Scale = s
+	end)
+	OpenBtn.Visible = true
+end
+local function show()
+	OpenBtn.Visible = false
+	Holder.Visible = true
+	fit()
+	local s = Scale.Scale
+	Scale.Scale = s * 0.9
+	tween(Scale, 0.28, { Scale = s }, Enum.EasingStyle.Back)
+end
+XBtn.MouseEnter:Connect(function()
+	tween(XBtn, 0.1, { BackgroundColor3 = ACCENT, TextColor3 = BLACK })
+end)
+XBtn.MouseLeave:Connect(function()
+	tween(XBtn, 0.15, { BackgroundColor3 = PANEL2, TextColor3 = SUB })
+end)
+XBtn.MouseButton1Click:Connect(hide)
+attachDrag(Head, Holder)
+attachDrag(OpenBtn, OpenBtn, show)
+bind(UserInputService.InputBegan:Connect(function(i, gp)
+	if gp or i.KeyCode ~= MENU_KEY then return end
+	if Holder.Visible then hide() else show() end
+end))
+
+status = function()
+	nowA.Text = State.Phase
+	nowB.Text = State.Target ~= "" and ("→ " .. State.Target) or (State.Auto and "waiting for the next run" or "turn on Auto Farm or tap Collect Now")
+	nowC.Text = State.Total > 0 and (State.Done .. "/" .. State.Total) or ""
+	tween(barFill, 0.2, { Size = UDim2.new(State.Total > 0 and State.Done / State.Total or 0, 0, 1, 0) })
+end
+status()
+
+-- light idle keep-alive (no VirtualUser click injection)
+pcall(function()
+	bind(LP.Idled:Connect(function()
+		if not State.Auto then return end
+		local hum = getHum()
+		if hum then pcall(function() hum:Move(Vector3.new(0, 0, 0)) end) end
+	end))
+end)
+
+task.spawn(function()
+	local last = -1e9
+	while running do
+		task.wait(0.3)
+		if State.Auto then
+			if State.FarmMins > 0 and State.FarmStart and os.clock() - State.FarmStart >= State.FarmMins * 60 then
+				setAuto(false)
+				setPhase("farm time is up", "")
+			elseif not State.Busy and os.clock() - last >= State.Every then
+				State.Stop = false
+				runFarm()
+				last = os.clock()
+			end
+		end
+	end
+end)
+
+task.spawn(function()
+	while running do
+		local ok, list, plot = pcall(scanBase)
+		if ok then
+			local waiting = 0
+			for _, e in ipairs(list) do waiting += e.pending or 0 end
+			headSub.Text = not plot and "couldn't find your base" or string.format("%d brainrots · %s waiting · you're on floor %d/%d", #list, fmtCash(waiting), myFloor(), math.max(#Floors, 1))
+		end
+		local el = State.FarmStart and (os.clock() - State.FarmStart) or 0
+		tiles[1].Text = fmtCash(State.Collected)
+		tiles[2].Text = el > 5 and fmtCash(State.Collected / (el / 60)) or "—"
+		if State.FarmMins > 0 and State.FarmStart then
+			tiles[3].Text = fmtTime(State.FarmMins * 60 - el) .. " left"
+		else
+			tiles[3].Text = State.FarmStart and fmtTime(el) or "0:00"
+		end
+		autoDesc.Text = State.Auto and string.format("run %d · %d stuck fixes · %d resets · %d skipped", State.Runs, State.Stucks, State.Resets, State.Skipped) or "walks to every brainrot and collects"
+		dot.BackgroundColor3 = State.Auto and WHITE or OFF
+		status()
+		task.wait(1)
+	end
+end)
+
+genv.__NOX_COLLECT_UNLOAD = function()
+	running = false
+	State.Stop = true
+	for _, c in ipairs(Conns) do pcall(function() c:Disconnect() end) end
+	pcall(function() PathFolder:Destroy() end)
+	pcall(function() Gui:Destroy() end)
+	genv.__NOX_COLLECT_UNLOAD = nil
+	genv.__NOX_COLLECT_GUI = nil
+end
+
+Holder.Visible = true
+show()
